@@ -91,6 +91,7 @@ class ModernBertDecoderConfig(PreTrainedConfig):
     classifier_dropout: float | int = 0.0
     classifier_bias: bool = False
     classifier_activation: str = "gelu"
+    add_cross_attention: bool = False
     use_cache: bool = True
     local_attention: int | None = 128
     layer_types: list[str] | None = None

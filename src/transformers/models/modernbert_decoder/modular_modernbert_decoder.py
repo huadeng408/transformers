@@ -14,7 +14,8 @@
 # limitations under the License.
 import math
 from collections.abc import Callable
-from typing import Literal
+from copy import copy
+from typing import Literal, cast
 
 import torch
 from huggingface_hub.dataclasses import strict
@@ -22,19 +23,25 @@ from torch import nn
 from torch.nn import BCEWithLogitsLoss, CrossEntropyLoss, MSELoss
 
 from ... import initialization as init
-from ...cache_utils import Cache, DynamicCache
+from ...cache_utils import Cache, CacheLayerMixin, DynamicCache, EncoderDecoderCache
 from ...configuration_utils import PreTrainedConfig
 from ...generation import GenerationMixin
-from ...masking_utils import create_causal_mask, create_sliding_window_causal_mask
+from ...masking_utils import create_bidirectional_mask, create_causal_mask, create_sliding_window_causal_mask
 from ...modeling_layers import GradientCheckpointingLayer
-from ...modeling_outputs import BaseModelOutputWithPast, CausalLMOutputWithPast, SequenceClassifierOutputWithPast
+from ...modeling_outputs import (
+    BaseModelOutputWithPast,
+    BaseModelOutputWithPastAndCrossAttentions,
+    CausalLMOutputWithCrossAttentions,
+    CausalLMOutputWithPast,
+    SequenceClassifierOutputWithPast,
+)
 from ...modeling_rope_utils import ROPE_INIT_FUNCTIONS
 from ...modeling_utils import ALL_ATTENTION_FUNCTIONS, PreTrainedModel, slice_logits_to_keep
 from ...processing_utils import Unpack
 from ...utils import TransformersKwargs, auto_docstring, can_return_tuple, logging
 from ...utils.deprecation import deprecate_kwarg
 from ...utils.generic import merge_with_config_defaults
-from ...utils.output_capturing import capture_outputs
+from ...utils.output_capturing import OutputRecorder, capture_outputs
 from ..modernbert.modeling_modernbert import (
     ModernBertEmbeddings,
     ModernBertMLP,
@@ -113,6 +120,7 @@ class ModernBertDecoderConfig(PreTrainedConfig):
     classifier_dropout: float | int = 0.0
     classifier_bias: bool = False
     classifier_activation: str = "gelu"
+    add_cross_attention: bool = False
     use_cache: bool = True
     local_attention: int | None = 128
     layer_types: list[str] | None = None
@@ -282,6 +290,56 @@ class ModernBertDecoderAttention(nn.Module):
         return attn_output, attn_weights
 
 
+class ModernBertDecoderCrossAttention(ModernBertDecoderAttention):
+    def __init__(self, config: ModernBertDecoderConfig, layer_idx: int):
+        super().__init__(config, layer_idx)
+        self.is_causal = False
+        self.is_sliding = False
+        self.sliding_window = None
+
+    def forward(
+        self,
+        hidden_states: torch.Tensor,
+        encoder_hidden_states: torch.Tensor,
+        attention_mask: torch.Tensor | None = None,
+        cache: EncoderDecoderCache | None = None,
+    ) -> tuple[torch.Tensor, torch.Tensor | None]:
+        query_shape = (*hidden_states.shape[:-1], -1, self.head_dim)
+        query_states = self.q_proj(hidden_states).view(query_shape).transpose(1, 2)
+
+        cross_cache = cache.cross_attention_cache if cache is not None else None
+        if cross_cache is not None and self.layer_idx < len(cross_cache) and cross_cache.is_sliding[self.layer_idx]:
+            # Generation can initialize both caches from the decoder config. A sliding
+            # cache must not truncate the encoder sequence, so do not use it here.
+            cross_cache = None
+
+        if cache is not None and cross_cache is not None and cache.is_updated.get(self.layer_idx, False):
+            layer = cast(CacheLayerMixin, cross_cache.layers[self.layer_idx])
+            key_states, value_states = layer.keys, layer.values
+        else:
+            encoder_shape = (*encoder_hidden_states.shape[:-1], -1, self.head_dim)
+            key_states = self.k_proj(encoder_hidden_states).view(encoder_shape).transpose(1, 2)
+            value_states = self.v_proj(encoder_hidden_states).view(encoder_shape).transpose(1, 2)
+            if cache is not None and cross_cache is not None:
+                key_states, value_states = cross_cache.update(key_states, value_states, self.layer_idx)
+                cache.is_updated[self.layer_idx] = True
+
+        attention_interface = ALL_ATTENTION_FUNCTIONS.get_interface(
+            self.config._attn_implementation, eager_attention_forward
+        )
+        attn_output, attn_weights = attention_interface(
+            self,
+            query_states,
+            key_states,
+            value_states,
+            attention_mask,
+            dropout=self.attention_dropout if self.training else 0.0,
+            scaling=self.scaling,
+        )
+        attn_output = attn_output.reshape(*hidden_states.shape[:-1], -1).contiguous()
+        return self.out_drop(self.Wo(attn_output)), attn_weights
+
+
 class ModernBertDecoderLayer(GradientCheckpointingLayer):
     def __init__(self, config: ModernBertDecoderConfig, layer_idx: int | None = None):
         super().__init__()
@@ -293,6 +351,9 @@ class ModernBertDecoderLayer(GradientCheckpointingLayer):
             else nn.Identity()
         )
         self.attn = ModernBertDecoderAttention(config=config, layer_idx=layer_idx)
+        self.cross_attn = ModernBertDecoderCrossAttention(config, layer_idx) if config.add_cross_attention else None
+        if config.add_cross_attention:
+            self.cross_attn_norm = nn.LayerNorm(config.hidden_size, eps=config.norm_eps, bias=config.norm_bias)
         self.mlp_norm = nn.LayerNorm(config.hidden_size, eps=config.norm_eps, bias=config.norm_bias)
         self.mlp = ModernBertDecoderMLP(config)
 
@@ -303,6 +364,8 @@ class ModernBertDecoderLayer(GradientCheckpointingLayer):
         position_embeddings: torch.Tensor = None,
         attention_mask: torch.Tensor | None = None,
         cache: Cache | None = None,
+        encoder_hidden_states: torch.Tensor | None = None,
+        encoder_attention_mask: torch.Tensor | None = None,
         **kwargs: Unpack[TransformersKwargs],
     ) -> tuple[torch.Tensor, tuple[torch.Tensor, torch.Tensor] | None]:
         residual = hidden_states
@@ -313,13 +376,22 @@ class ModernBertDecoderLayer(GradientCheckpointingLayer):
             hidden_states=hidden_states,
             position_embeddings=position_embeddings,
             attention_mask=attention_mask,
-            cache=cache,
+            cache=cache.self_attention_cache if isinstance(cache, EncoderDecoderCache) else cache,
             **kwargs,
         )
         hidden_states = attn_outputs[0]
 
         # Add residual connection
         hidden_states = residual + hidden_states
+
+        if self.cross_attn is not None and encoder_hidden_states is not None:
+            cross_output, _ = self.cross_attn(
+                self.cross_attn_norm(hidden_states),
+                encoder_hidden_states,
+                attention_mask=encoder_attention_mask,
+                cache=cache if isinstance(cache, EncoderDecoderCache) else None,
+            )
+            hidden_states = hidden_states + cross_output
 
         # MLP
         residual = hidden_states
@@ -341,7 +413,8 @@ class ModernBertDecoderPreTrainedModel(ModernBertPreTrainedModel):
     _can_compile_fullgraph = True
     _can_record_outputs = {
         "hidden_states": ModernBertDecoderLayer,
-        "attentions": ModernBertDecoderAttention,
+        "attentions": OutputRecorder(ModernBertDecoderAttention, index=1, layer_name="attn"),
+        "cross_attentions": ModernBertDecoderCrossAttention,
     }
 
     def _init_weights(self, module: nn.Module):
@@ -430,10 +503,15 @@ class ModernBertDecoderModel(ModernBertDecoderPreTrainedModel):
         cache: Cache | None = None,
         inputs_embeds: torch.Tensor | None = None,
         use_cache: bool | None = None,
+        encoder_hidden_states: torch.Tensor | None = None,
+        encoder_attention_mask: torch.Tensor | None = None,
         **kwargs: Unpack[TransformersKwargs],
-    ) -> tuple[torch.Tensor, ...] | BaseModelOutputWithPast:
+    ) -> tuple[torch.Tensor, ...] | BaseModelOutputWithPast | BaseModelOutputWithPastAndCrossAttentions:
         if (input_ids is None) ^ (inputs_embeds is not None):
             raise ValueError("You must specify exactly one of input_ids or inputs_embeds")
+
+        if encoder_hidden_states is not None and not self.config.add_cross_attention:
+            raise ValueError("Set add_cross_attention=True to use ModernBERT Decoder with encoder hidden states.")
 
         # Calculate embeddings
         hidden_states = self.embeddings(input_ids=input_ids, inputs_embeds=inputs_embeds)
@@ -441,6 +519,10 @@ class ModernBertDecoderModel(ModernBertDecoderPreTrainedModel):
         # Handle cache and cache setup
         if use_cache and cache is None:
             cache = DynamicCache(config=self.config)
+        if cache is not None and encoder_hidden_states is not None and not isinstance(cache, EncoderDecoderCache):
+            cross_config = copy(self.config)
+            cross_config.layer_types = ["full_attention"] * self.config.num_hidden_layers
+            cache = EncoderDecoderCache(cache, DynamicCache(config=cross_config))
 
         if position_ids is None:
             batch_size = hidden_states.shape[0]
@@ -464,6 +546,14 @@ class ModernBertDecoderModel(ModernBertDecoderPreTrainedModel):
                 "sliding_attention": create_sliding_window_causal_mask(**mask_kwargs),
             }
 
+        if encoder_hidden_states is not None:
+            encoder_attention_mask = create_bidirectional_mask(
+                config=self.config,
+                inputs_embeds=hidden_states,
+                attention_mask=encoder_attention_mask,
+                encoder_hidden_states=encoder_hidden_states,
+            )
+
         position_embeddings = {}
         for layer_type in set(self.config.layer_types):
             position_embeddings[layer_type] = self.rotary_emb(hidden_states, position_ids, layer_type)
@@ -475,15 +565,17 @@ class ModernBertDecoderModel(ModernBertDecoderPreTrainedModel):
                 position_embeddings=position_embeddings[self.config.layer_types[i]],
                 cache=cache,
                 position_ids=position_ids,
+                encoder_hidden_states=encoder_hidden_states,
+                encoder_attention_mask=encoder_attention_mask,
                 **kwargs,
             )
 
         hidden_states = self.final_norm(hidden_states)
 
-        return BaseModelOutputWithPast(
-            last_hidden_state=hidden_states,
-            cache=cache,
+        output_class = (
+            BaseModelOutputWithPastAndCrossAttentions if self.config.add_cross_attention else BaseModelOutputWithPast
         )
+        return output_class(last_hidden_state=hidden_states, cache=cache)
 
 
 @auto_docstring(
@@ -523,8 +615,10 @@ class ModernBertDecoderForCausalLM(ModernBertDecoderPreTrainedModel, GenerationM
         labels: torch.LongTensor | None = None,
         use_cache: bool | None = None,
         logits_to_keep: int | torch.Tensor = 0,
+        encoder_hidden_states: torch.Tensor | None = None,
+        encoder_attention_mask: torch.Tensor | None = None,
         **kwargs: Unpack[TransformersKwargs],
-    ) -> tuple | CausalLMOutputWithPast:
+    ) -> tuple | CausalLMOutputWithPast | CausalLMOutputWithCrossAttentions:
         r"""
         Returns:
             [`~modeling_outputs.CausalLMOutputWithPast`]
@@ -547,13 +641,15 @@ class ModernBertDecoderForCausalLM(ModernBertDecoderPreTrainedModel, GenerationM
         "The capital of France is Paris"
         ```
         """
-        outputs: BaseModelOutputWithPast = self.model(
+        outputs = self.model(
             input_ids=input_ids,
             attention_mask=attention_mask,
             position_ids=position_ids,
             cache=cache,
             inputs_embeds=inputs_embeds,
             use_cache=use_cache,
+            encoder_hidden_states=encoder_hidden_states,
+            encoder_attention_mask=encoder_attention_mask,
             **kwargs,
         )
 
@@ -565,12 +661,14 @@ class ModernBertDecoderForCausalLM(ModernBertDecoderPreTrainedModel, GenerationM
         if labels is not None:
             loss = self.loss_function(logits=logits, labels=labels, vocab_size=self.config.vocab_size, **kwargs)
 
-        return CausalLMOutputWithPast(
+        output_class = CausalLMOutputWithCrossAttentions if self.config.add_cross_attention else CausalLMOutputWithPast
+        return output_class(
             loss=loss,
             logits=logits,
             cache=outputs.cache,
             hidden_states=outputs.hidden_states,
             attentions=outputs.attentions,
+            **({"cross_attentions": outputs.cross_attentions} if self.config.add_cross_attention else {}),
         )
 
 
